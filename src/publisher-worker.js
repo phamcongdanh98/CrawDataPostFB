@@ -72,10 +72,42 @@ function getCandidateUrls(post) {
   return urls;
 }
 
+const POST_ATTEMPT_TIMEOUT_MS = 45000;
+
+/**
+ * Đóng tab an toàn với timeout ngắn để tránh treo khi renderer bị đóng băng
+ */
+async function safeClosePage(page) {
+  if (!page) return;
+  try {
+    await Promise.race([
+      page.close(),
+      sleep(2000)
+    ]);
+  } catch (e) {}
+}
+
+/**
+ * Thực thi một tác vụ bất đồng bộ với giới hạn thời gian cứng
+ */
+async function runWithTimeout(promise, timeoutMs, timeoutMessage) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(timeoutMessage)), timeoutMs);
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 /**
  * Xử lý một bài viết đơn lẻ
  */
-async function processSinglePost(pageOrContext, post) {
+async function processSinglePost(pageOrContext, post, options = {}) {
   let page = null;
   let shouldClose = false;
   let result = null;
@@ -88,12 +120,16 @@ async function processSinglePost(pageOrContext, post) {
       page = pageOrContext;
     }
 
-    page.setDefaultTimeout(30000);
-    page.setDefaultNavigationTimeout(30000);
+    page.setDefaultTimeout(25000);
+    page.setDefaultNavigationTimeout(25000);
 
     const urls = getCandidateUrls(post);
 
     for (let i = 0; i < urls.length; i++) {
+      if (typeof options.shouldStop === 'function' && options.shouldStop()) {
+        return { status: 'ERROR', reason: 'Đã dừng theo yêu cầu người dùng' };
+      }
+
       const targetUrl = urls[i];
       let pageLoaded = true;
       try {
@@ -122,6 +158,13 @@ async function processSinglePost(pageOrContext, post) {
       if (i < urls.length - 1) {
         await sleep(200);
       }
+    }
+
+    // Trang Reel tự tải thêm các reel khác bên dưới -> số like/bình luận/chia sẻ cào được không thuộc bài này
+    if (result && /\/reel\//.test(page.url())) {
+      delete result.likes;
+      delete result.comments;
+      delete result.shares;
     }
 
     return result || { status: 'NOT_FOUND', reason: 'Không tìm thấy thông tin người đăng' };
@@ -230,20 +273,49 @@ async function runPublisherWorker(options = {}) {
           let attempt = 0;
           let postResult = null;
 
-          while (attempt < config.FB_MAX_RETRIES) {
+          while (attempt < config.FB_MAX_RETRIES && !jobState.stopRequested) {
             attempt++;
-            postResult = await processSinglePost(workerPage, post);
+            try {
+              postResult = await runWithTimeout(
+                processSinglePost(workerPage, post, { shouldStop: () => jobState.stopRequested }),
+                POST_ATTEMPT_TIMEOUT_MS,
+                `Quá thời gian xử lý bài viết (${POST_ATTEMPT_TIMEOUT_MS / 1000}s)`
+              );
+            } catch (timeoutErr) {
+              postResult = {
+                status: 'ERROR',
+                reason: timeoutErr.message
+              };
+            }
 
             // Dừng ngay nếu không phải lỗi hệ thống/mạng (NOT_FOUND được coi là kết quả hợp lệ, không retry lãng phí)
             if (postResult.status !== 'ERROR') {
               break;
             }
 
+            // Khi gặp lỗi timeout hoặc tab bị đơ, đóng tab cũ và mở tab mới để tránh kẹt các bài sau
+            await safeClosePage(workerPage);
+            workerPage = null;
+            if (!jobState.stopRequested) {
+              try {
+                workerPage = await context.newPage();
+                workerPage.setDefaultTimeout(25000);
+                workerPage.setDefaultNavigationTimeout(25000);
+              } catch (recreateErr) {
+                console.warn(`[Publisher] [Worker ${workerId}] Không thể tạo tab mới:`, recreateErr.message);
+                break;
+              }
+            }
+
             // Chỉ retry khi gặp lỗi mạng/timeout ERROR
-            if (attempt < config.FB_MAX_RETRIES) {
+            if (attempt < config.FB_MAX_RETRIES && !jobState.stopRequested) {
               console.warn(`[Publisher] Bài ${post.id} gặp sự cố mạng (lần ${attempt}/${config.FB_MAX_RETRIES}): ${postResult.reason}. Thử lại...`);
               await sleep(300);
             }
+          }
+
+          if (!postResult) {
+            postResult = { status: 'ERROR', reason: 'Không thể khởi tạo tab xử lý' };
           }
 
           // Cập nhật Database ngay lập tức
@@ -283,11 +355,7 @@ async function runPublisherWorker(options = {}) {
           }
         }
       } finally {
-        if (workerPage) {
-          try {
-            await workerPage.close();
-          } catch (e) {}
-        }
+        await safeClosePage(workerPage);
       }
     }
 
@@ -303,7 +371,7 @@ async function runPublisherWorker(options = {}) {
     console.error('[Worker] Lỗi nghiêm trọng trong quá trình xử lý:', err);
   } finally {
     jobState.isRunning = false;
-    await closeBrowserContext();
+    await Promise.race([closeBrowserContext(), sleep(5000)]).catch(() => {});
     console.log(`[Worker] Kết thúc tiến trình. Xử lý: ${jobState.processed}/${jobState.total} (FOUND: ${jobState.found}, NOT_FOUND: ${jobState.notFound}, Lỗi: ${jobState.errors})`);
   }
 

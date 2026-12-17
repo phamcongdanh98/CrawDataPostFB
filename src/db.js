@@ -285,9 +285,11 @@ function updatePublisherResult(id, result) {
       publisher_raw_text = COALESCE(@publisher_raw_text, publisher_raw_text),
       publisher_method = COALESCE(@publisher_method, publisher_method),
       publisher_checked_at = @now,
-      likes_count = CASE WHEN @likes IS NOT NULL AND @likes >= 0 THEN @likes ELSE likes_count END,
-      comments_count = CASE WHEN @comments IS NOT NULL AND @comments >= 0 THEN @comments ELSE comments_count END,
-      shares_count = CASE WHEN @shares IS NOT NULL AND @shares >= 0 THEN @shares ELSE shares_count END,
+      -- Số liệu Graph API là nguồn chuẩn: số cào từ trang web chỉ dùng để bù khi Graph chưa có (= 0),
+      -- không ghi đè số Graph và không ghi số 0 (trang web hay đếm thiếu reaction / đọc nhầm khối khác)
+      likes_count = CASE WHEN COALESCE(likes_count, 0) = 0 AND @likes > 0 THEN @likes ELSE likes_count END,
+      comments_count = CASE WHEN COALESCE(comments_count, 0) = 0 AND @comments > 0 THEN @comments ELSE comments_count END,
+      shares_count = CASE WHEN COALESCE(shares_count, 0) = 0 AND @shares > 0 THEN @shares ELSE shares_count END,
       post_type = CASE
         WHEN post_type = 'SHARED' THEN 'SHARED'
         WHEN @post_type = 'SHARED' THEN 'SHARED'
@@ -322,6 +324,8 @@ function updatePublisherResult(id, result) {
  * @param {Object|number} optionsOrLimit
  * @param {boolean} legacyForce
  */
+const MAX_ERROR_ATTEMPTS = 5;
+
 function getPendingPosts(optionsOrLimit = {}, legacyForce = false) {
   const db = getDb();
   let limit = 10000;
@@ -348,10 +352,13 @@ function getPendingPosts(optionsOrLimit = {}, legacyForce = false) {
   const params = {};
 
   if (!force) {
+    // ERROR thường là lỗi tạm thời (mất kết nối, trình duyệt bị đóng, chưa đăng nhập) nên được thử lại,
+    // giới hạn số lần để bài lỗi vĩnh viễn không bị quét lặp mãi.
+    const retryError = `(publisher_status = 'ERROR' AND attempt_count < ${MAX_ERROR_ATTEMPTS})`;
     if (includeNotFound) {
-      conditions.push(`(publisher_status = 'PENDING' OR publisher_status = 'NOT_FOUND')`);
+      conditions.push(`(publisher_status = 'PENDING' OR publisher_status = 'NOT_FOUND' OR ${retryError})`);
     } else {
-      conditions.push(`publisher_status = 'PENDING'`);
+      conditions.push(`(publisher_status = 'PENDING' OR ${retryError})`);
     }
   }
 

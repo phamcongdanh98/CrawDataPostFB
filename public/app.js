@@ -15,6 +15,8 @@ const state = {
   mediaType: 'ALL',
   pageId: '',
   minLikes: '',
+  minComments: '',
+  minShares: '',
   selectedPostIds: new Set(),
   sortBy: 'created_time',
   sortOrder: 'DESC',
@@ -146,6 +148,21 @@ const filterSearch = document.getElementById('filterSearch');
 const btnClearSearch = document.getElementById('btnClearSearch');
 const filterStatus = document.getElementById('filterStatus');
 const filterMinLikes = document.getElementById('filterMinLikes');
+const filterMinComments = document.getElementById('filterMinComments');
+const filterMinShares = document.getElementById('filterMinShares');
+
+// Bộ lọc ngưỡng tương tác tối thiểu (>=), dùng chung cho danh sách, thống kê, biểu đồ và xuất file
+const MIN_ENGAGEMENT_FILTERS = [
+  { key: 'minLikes', input: () => filterMinLikes, icon: '❤️', unit: 'likes', tag: 'Min Like' },
+  { key: 'minComments', input: () => filterMinComments, icon: '💬', unit: 'comments', tag: 'Min Comment' },
+  { key: 'minShares', input: () => filterMinShares, icon: '🔁', unit: 'shares', tag: 'Min Share' }
+];
+
+function appendMinEngagementParams(params) {
+  MIN_ENGAGEMENT_FILTERS.forEach(f => {
+    if (state[f.key]) params.set(f.key, state[f.key]);
+  });
+}
 const filterSortBy = document.getElementById('filterSortBy');
 const btnExportExcelFiltered = document.getElementById('btnExportExcelFiltered');
 const btnExportExcelFilteredText = document.getElementById('btnExportExcelFilteredText');
@@ -686,7 +703,7 @@ function updateExportLinks() {
   if (state.postType && state.postType !== 'ALL') params.set('postType', state.postType);
   if (state.mediaType && state.mediaType !== 'ALL') params.set('mediaType', state.mediaType);
   if (state.search) params.set('search', state.search);
-  if (state.minLikes) params.set('minLikes', state.minLikes);
+  appendMinEngagementParams(params);
   if (state.sortBy) params.set('sortBy', state.sortBy);
   if (state.sortOrder) params.set('sortOrder', state.sortOrder);
 
@@ -933,21 +950,24 @@ function renderActiveFilterChips() {
     });
   }
 
-  // 6. Like tối thiểu
-  if (state.minLikes && Number(state.minLikes) > 0) {
-    chips.push({
-      key: 'minLikes',
-      icon: '❤️',
-      label: `>= ${state.minLikes} likes`,
-      clear: () => {
-        state.minLikes = '';
-        if (filterMinLikes) filterMinLikes.value = '';
-        state.page = 1;
-        updateExportLinks();
-        fetchPosts();
-      }
-    });
-  }
+  // 6. Ngưỡng tương tác tối thiểu (Like / Comment / Share)
+  MIN_ENGAGEMENT_FILTERS.forEach(f => {
+    if (state[f.key] && Number(state[f.key]) > 0) {
+      chips.push({
+        key: f.key,
+        icon: f.icon,
+        label: `>= ${state[f.key]} ${f.unit}`,
+        clear: () => {
+          state[f.key] = '';
+          const el = f.input();
+          if (el) el.value = '';
+          state.page = 1;
+          updateExportLinks();
+          fetchPosts();
+        }
+      });
+    }
+  });
 
   // 7. Từ khóa tìm kiếm
   if (state.search && state.search.trim()) {
@@ -1001,8 +1021,11 @@ if (btnClearAllActiveFilters) {
     if (filterBatchSelect) filterBatchSelect.value = 'ALL';
     state.status = 'ALL';
     if (filterStatus) filterStatus.value = 'ALL';
-    state.minLikes = '';
-    if (filterMinLikes) filterMinLikes.value = '';
+    MIN_ENGAGEMENT_FILTERS.forEach(f => {
+      state[f.key] = '';
+      const el = f.input();
+      if (el) el.value = '';
+    });
     state.search = '';
     if (filterSearch) filterSearch.value = '';
     if (btnClearSearch) btnClearSearch.style.display = 'none';
@@ -1050,7 +1073,7 @@ function updateStatsFilterBanner(isFiltering) {
 
   const tags = [];
   if (state.search && state.search.trim()) tags.push(`Từ khóa: "${state.search.trim()}"`);
-  if (state.minLikes) tags.push(`Min Like: ≥ ${state.minLikes}`);
+  MIN_ENGAGEMENT_FILTERS.forEach(f => { if (state[f.key]) tags.push(`${f.tag}: ≥ ${state[f.key]}`); });
   if (state.postType && state.postType !== 'ALL') tags.push(`Loại: ${state.postType === 'SHARED' ? 'Chia sẻ' : 'Tự đăng'}`);
   if (state.status && state.status !== 'ALL') {
     const statusMap = { 'FOUND': 'Đã xác định', 'PENDING': 'Chờ quét', 'NOT_FOUND': 'Chưa nhận diện', 'ERROR': 'Lỗi' };
@@ -1076,14 +1099,14 @@ async function fetchStats() {
     if (state.postType && state.postType !== 'ALL') params.set('postType', state.postType);
     if (state.mediaType && state.mediaType !== 'ALL') params.set('mediaType', state.mediaType);
     if (state.search && state.search.trim()) params.set('search', state.search.trim());
-    if (state.minLikes) params.set('minLikes', state.minLikes);
+    appendMinEngagementParams(params);
 
     const isFiltering = Boolean(
       (state.batchId && state.batchId !== 'ALL') ||
       state.since ||
       state.until ||
       state.publisher ||
-      state.minLikes ||
+      MIN_ENGAGEMENT_FILTERS.some(f => state[f.key]) ||
       (state.status && state.status !== 'ALL') ||
       (state.postType && state.postType !== 'ALL') ||
       (state.mediaType && state.mediaType !== 'ALL') ||
@@ -1225,7 +1248,7 @@ async function fetchPosts() {
   if (state.postType && state.postType !== 'ALL') params.set('postType', state.postType);
   if (state.mediaType && state.mediaType !== 'ALL') params.set('mediaType', state.mediaType);
   if (state.search) params.set('search', state.search);
-  if (state.minLikes) params.set('minLikes', state.minLikes);
+  appendMinEngagementParams(params);
   if (state.sortBy) params.set('sortBy', state.sortBy);
   if (state.sortOrder) params.set('sortOrder', state.sortOrder);
 
@@ -1591,14 +1614,17 @@ if (filterPublisherSelect) {
   });
 }
 
-if (filterMinLikes) {
-  filterMinLikes.addEventListener('input', debounce((e) => {
-    state.minLikes = e.target.value.trim();
+MIN_ENGAGEMENT_FILTERS.forEach(f => {
+  const el = f.input();
+  if (!el) return;
+  el.addEventListener('input', debounce((e) => {
+    const v = e.target.value.trim();
+    state[f.key] = v && Number(v) > 0 ? String(parseInt(v, 10)) : '';
     state.page = 1;
     updateExportLinks();
     fetchPosts();
   }, 350));
-}
+});
 
 if (filterSortBy) {
   filterSortBy.addEventListener('change', (e) => {
@@ -2860,7 +2886,7 @@ async function fetchChartData() {
     if (state.status && state.status !== 'ALL') params.set('status', state.status);
     if (state.postType && state.postType !== 'ALL') params.set('postType', state.postType);
     if (state.search && state.search.trim()) params.set('search', state.search.trim());
-    if (state.minLikes) params.set('minLikes', state.minLikes);
+    appendMinEngagementParams(params);
 
     const queryString = params.toString();
     const url = queryString ? `/api/chart-data?${queryString}` : '/api/chart-data';

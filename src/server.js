@@ -99,6 +99,19 @@ app.post('/api/settings', async (req, res) => {
 
     config.updateEnvConfig(updates);
 
+    // Đồng bộ danh mục Fanpage: Page vừa lưu phải là Page active,
+    // nếu không UI sẽ lọc bài theo pageId cũ và hiển thị 0 bài.
+    if (updates.FB_PAGE_ID) {
+      const existing = db.getAllFanpages().find(f => f.id === updates.FB_PAGE_ID);
+      db.upsertFanpage({
+        id: updates.FB_PAGE_ID,
+        name: existing?.name || `Fanpage ${updates.FB_PAGE_ID}`,
+        accessToken: updates.FB_PAGE_ACCESS_TOKEN || '',
+        isActive: 1
+      });
+      db.setActiveFanpage(updates.FB_PAGE_ID);
+    }
+
     res.json({
       success: true,
       message: 'Đã lưu cấu hình thành công vào .env',
