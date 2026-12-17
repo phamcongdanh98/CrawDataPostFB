@@ -4,6 +4,26 @@ const fs = require('fs');
 
 let globalContext = null;
 let isClosing = false;
+let cachedCookieHeader = null;
+let cachedCookieTimestamp = 0;
+const COOKIE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 phút
+
+// Tập loại tài nguyên không cần thiết cho việc trích xuất người đăng (O(1) lookup)
+const BLOCKED_RESOURCE_TYPES = new Set([
+  'image',
+  'font',
+  'media',
+  'ping',
+  'beacon',
+  'csp_report',
+  'websocket',
+  'manifest',
+  'texttrack',
+  'eventsource'
+]);
+
+// 1 RegExp biên dịch sẵn thay cho 35+ lệnh .includes() trên từng request
+const BLOCKED_URL_REGEX = /\.(?:mp4|webm|mp3|m4a|m4v|jpg|jpeg|png|gif|webp|svg|ico|woff2?|ttf|eot|otf|css)(?:$|\?)|google-analytics|doubleclick|clarity\.ms|\/ajax\/bz|\/browser_reporting|\/ajax\/haste-response\/|\/chat\/pull|\/pull\/|presence|hsts-pixel|facebook\.com\/tr\/|telemetry|falco|gateway\.facebook\.com|comet_activity|privacy_sandbox|web_speed|logging_client_events|connect\.facebook\.net|instagram\.com|threads\.net|\/video\/|video_channel|\/notifications\/|\/ajax\/mercury/i;
 
 /**
  * Khởi tạo hoặc lấy Browser Context dùng chung với persistent profile
@@ -13,7 +33,7 @@ async function getBrowserContext(customOptions = {}) {
   if (globalContext) {
     try {
       // Kiểm tra context còn sống hay không
-      const pages = globalContext.pages();
+      globalContext.pages();
       return globalContext;
     } catch (e) {
       globalContext = null;
@@ -31,10 +51,10 @@ async function getBrowserContext(customOptions = {}) {
 
   globalContext = await chromium.launchPersistentContext(config.FB_PROFILE_DIR, {
     headless,
-    viewport: { width: 1280, height: 800 },
+    viewport: { width: 800, height: 600 },
     locale: 'vi-VN',
     timezoneId: config.TZ,
-    userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     serviceWorkers: 'block',
     args: [
       '--disable-blink-features=AutomationControlled',
@@ -43,6 +63,10 @@ async function getBrowserContext(customOptions = {}) {
       '--disable-dev-shm-usage',
       '--disable-infobars',
       '--disable-gpu',
+      '--disable-software-rasterizer',
+      '--disable-gl-drawing-for-tests',
+      '--disable-canvas-aa',
+      '--disable-2d-canvas-clip-aa',
       '--disable-extensions',
       '--mute-audio',
       '--blink-settings=imagesEnabled=false',
@@ -57,55 +81,32 @@ async function getBrowserContext(customOptions = {}) {
       '--disable-hang-monitor',
       '--disable-prompt-on-repost',
       '--disable-sync',
-      '--enable-features=NetworkService,NetworkServiceInProcess',
-      '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints,IsolateOrigins,site-per-process',
+      '--js-flags=--max-old-space-size=384',
+      // Không dùng NetworkServiceInProcess & không tắt site-per-process để nhiều tab phân tải đều trên nhiều nhân CPU
+      '--disable-features=Translate,BackForwardCache,AcceptCHFrame,MediaRouter,OptimizationHints',
       '--no-first-run',
-      '--window-size=1280,800'
+      '--window-size=800,600'
     ]
   });
 
-  // Chặn tải hình ảnh, phông chữ, stream video/audio và tracking để tăng tốc tối đa (tiết kiệm 70-85% thời gian và băng thông)
+  // Chặn tải ảnh, font, video, CSS nặng và telemetry để tối ưu CPU/RAM/băng thông tối đa
   await globalContext.route('**/*', (route) => {
     const req = route.request();
     const resourceType = req.resourceType();
-    const url = req.url().toLowerCase();
-    if (
-      resourceType === 'image' ||
-      resourceType === 'font' ||
-      resourceType === 'media' ||
-      resourceType === 'ping' ||
-      resourceType === 'beacon' ||
-      resourceType === 'csp_report' ||
-      resourceType === 'websocket' ||
-      url.endsWith('.mp4') ||
-      url.endsWith('.webm') ||
-      url.endsWith('.mp3') ||
-      url.includes('google-analytics') ||
-      url.includes('doubleclick') ||
-      url.includes('clarity.ms') ||
-      url.includes('/ajax/bz') ||
-      url.includes('/browser_reporting') ||
-      url.includes('/ajax/haste-response/') ||
-      url.includes('/chat/pull') ||
-      url.includes('/pull/') ||
-      url.includes('presence') ||
-      url.includes('hsts-pixel') ||
-      url.includes('facebook.com/tr/') ||
-      url.includes('telemetry') ||
-      url.includes('falco') ||
-      url.includes('gateway.facebook.com') ||
-      url.includes('comet_activity') ||
-      url.includes('privacy_sandbox') ||
-      url.includes('web_speed') ||
-      url.includes('logging_client_events') ||
-      url.includes('connect.facebook.net') ||
-      url.includes('instagram.com') ||
-      url.includes('threads.net') ||
-      url.includes('/video/') ||
-      url.includes('video_channel')
-    ) {
-      return route.abort();
+
+    // Trả CSS rỗng 200 OK ngay lập tức để Facebook Bootloader kích hoạt onload tức thì mà không phải tải/parse CSS hay tính layout
+    if (resourceType === 'stylesheet') {
+      return route.fulfill({ status: 200, contentType: 'text/css', body: '' });
     }
+
+    if (BLOCKED_RESOURCE_TYPES.has(resourceType)) {
+      return route.abort('blockedbyclient');
+    }
+
+    if (BLOCKED_URL_REGEX.test(req.url())) {
+      return route.abort('blockedbyclient');
+    }
+
     route.continue();
   });
 
@@ -118,6 +119,46 @@ async function getBrowserContext(customOptions = {}) {
   });
 
   return globalContext;
+}
+
+/**
+ * Đọc danh sách Cookie phiên đăng nhập Facebook từ fb-profile (dùng cho HTTP SSR Fast-Path không cần mở tab Chromium)
+ * Tự động đóng Chromium ngay sau khi trích xuất để giải phóng 100% RAM/CPU
+ */
+async function extractFacebookCookies(options = {}) {
+  const forceRefresh = Boolean(options.forceRefresh);
+  if (!forceRefresh && cachedCookieHeader && (Date.now() - cachedCookieTimestamp) < COOKIE_CACHE_TTL_MS) {
+    return {
+      cookieHeader: cachedCookieHeader,
+      hasCUser: /(?:^|;\s*)c_user=/.test(cachedCookieHeader)
+    };
+  }
+
+  const wasOpen = Boolean(globalContext);
+  const ctx = await getBrowserContext({ headless: true });
+  const cookies = await ctx.cookies('https://www.facebook.com');
+  const hasCUser = cookies.some(c => c.name === 'c_user' && c.value);
+  const cookieHeader = cookies.map(c => `${c.name}=${c.value}`).join('; ');
+
+  if (hasCUser) {
+    cachedCookieHeader = cookieHeader;
+    cachedCookieTimestamp = Date.now();
+  } else {
+    cachedCookieHeader = null;
+    cachedCookieTimestamp = 0;
+  }
+
+  // Nếu trước đó Chromium chưa mở, đóng ngay để không giữ tiến trình Chromium ăn RAM/CPU trong lúc quét HTTP
+  if (!wasOpen && options.closeAfter !== false) {
+    await closeBrowserContext();
+  }
+
+  return { cookieHeader, hasCUser, cookiesCount: cookies.length };
+}
+
+function invalidateCookieCache() {
+  cachedCookieHeader = null;
+  cachedCookieTimestamp = 0;
 }
 
 /**
@@ -198,5 +239,7 @@ async function closeBrowserContext() {
 module.exports = {
   getBrowserContext,
   checkPageLogin,
-  closeBrowserContext
+  closeBrowserContext,
+  extractFacebookCookies,
+  invalidateCookieCache
 };

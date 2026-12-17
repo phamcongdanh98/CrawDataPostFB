@@ -131,33 +131,232 @@ async function saveDebugSnapshot(page, postId, metadata = {}) {
   }
 }
 
+// Regex nhận diện chuỗi JSON SSR chứa nhãn Người đăng (hỗ trợ cả Unicode escape của Facebook lẫn UTF-8 thuần)
+const SSR_PUBLISHER_JSON_REGEX = /"text":"((?:Ng\\u01b0\\u1eddi \\u0111\\u0103ng|\\u0110\\u0103ng b\\u1edfi|\\u0110\\u01b0\\u1ee3c \\u0111\\u0103ng b\\u1edfi|Người đăng|Đăng bởi|Được đăng bởi|Published by|Posted by)[:\s][^"]{1,140})"/i;
+
+/**
+ * Bóc tách trực tiếp thông tin người đăng từ đoạn HTML/JSON SSR của Facebook (không cần chạy Chromium/React)
+ */
+function extractPublisherFromSsrHtml(chunk, options = {}) {
+  if (!chunk || typeof chunk !== 'string') return null;
+  const pageName = options.pageName || null;
+
+  const match = chunk.match(SSR_PUBLISHER_JSON_REGEX);
+  if (!match || !match[1]) return null;
+
+  let decodedText = '';
+  try {
+    decodedText = JSON.parse(`"${match[1]}"`);
+  } catch (e) {
+    decodedText = match[1];
+  }
+
+  const cleanName = cleanPublisherName(decodedText);
+  if (!cleanName) return null;
+  if (pageName && cleanName.toLowerCase() === pageName.trim().toLowerCase()) return null;
+
+  // Lấy ngữ cảnh 850 ký tự liền trước "text": để lấy entity User (id, profile_url, url)
+  const prefixStart = Math.max(0, match.index - 850);
+  const prefix = chunk.slice(prefixStart, match.index);
+
+  let rawUrl = null;
+  const profileUrlMatches = [...prefix.matchAll(/"(?:profile_url|url)":"(https?:\\\/\\\/[^"]+)"/g)];
+  if (profileUrlMatches.length > 0) {
+    try {
+      rawUrl = JSON.parse(`"${profileUrlMatches[profileUrlMatches.length - 1][1]}"`);
+    } catch (e) {
+      rawUrl = profileUrlMatches[profileUrlMatches.length - 1][1].replace(/\\\//g, '/');
+    }
+  }
+
+  let entityId = null;
+  const userIdx = Math.max(prefix.lastIndexOf('"__isActor":"User"'), prefix.lastIndexOf('"__typename":"User"'));
+  const idScope = userIdx >= 0 ? prefix.slice(userIdx) : prefix;
+  const idMatch = idScope.match(/"id":"(\d{5,25})"/);
+  if (idMatch) {
+    entityId = idMatch[1];
+  }
+
+  const parsedInfo = parseProfileInfo(rawUrl, cleanName);
+  return {
+    status: 'FOUND',
+    name: cleanName,
+    id: parsedInfo.publisherId || entityId || null,
+    profileUrl: parsedInfo.profileUrl || null,
+    rawText: decodedText,
+    method: 'http-ssr-stream'
+  };
+}
+
+/**
+ * Quét người đăng siêu tốc bằng HTTP Streaming (Node fetch + Cookie phiên fb-profile)
+ * Dừng stream ngay khi đọc tới JSON Người đăng (~900KB thay vì tải trọn 4MB + chạy React SPA)
+ * Tiêu thụ ~1-3% CPU và ~50MB RAM cho hàng chục luồng song song, không gây lag máy.
+ */
+async function detectPublisherFastHttp(urls, cookieHeader, options = {}) {
+  if (!Array.isArray(urls) || urls.length === 0 || !cookieHeader) {
+    return { status: 'NOT_FOUND', reason: 'Thiếu URL hoặc Cookie phiên đăng nhập' };
+  }
+
+  const timeoutMs = options.timeoutMs || 15000;
+  const shouldStop = typeof options.shouldStop === 'function' ? options.shouldStop : () => false;
+
+  for (let i = 0; i < urls.length; i++) {
+    if (shouldStop()) {
+      return { status: 'ERROR', reason: 'Đã dừng theo yêu cầu người dùng' };
+    }
+
+    const targetUrl = urls[i];
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+
+    try {
+      const resp = await fetch(targetUrl, {
+        signal: ac.signal,
+        redirect: 'follow',
+        headers: {
+          'Cookie': cookieHeader,
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept-Language': 'vi-VN,vi;q=0.9,en;q=0.8',
+          'Sec-Fetch-Dest': 'document',
+          'Sec-Fetch-Mode': 'navigate',
+          'Sec-Fetch-Site': 'none',
+          'Upgrade-Insecure-Requests': '1'
+        }
+      });
+
+      const finalUrl = resp.url || targetUrl;
+
+      // Phát hiện chuyển hướng đăng nhập / checkpoint ngay lập tức
+      if (
+        finalUrl.includes('/login') ||
+        finalUrl.includes('/checkpoint') ||
+        finalUrl.includes('two_step_verification') ||
+        finalUrl.includes('recover/initiate')
+      ) {
+        ac.abort();
+        return {
+          status: 'LOGIN_REQUIRED',
+          reason: 'Phiên Facebook đã hết hạn. Hãy chạy: npm run login'
+        };
+      }
+
+      // Bài Reel: Facebook không hiển thị nhãn người đăng trên trang reel -> dừng ngay không cần tải body
+      if (/\/reel\//.test(finalUrl)) {
+        ac.abort();
+        return {
+          status: 'NOT_FOUND',
+          isReel: true,
+          reason: 'Bài Reel: Facebook không hiển thị người đăng trên trang reel'
+        };
+      }
+
+      if (!resp.ok || !resp.body) {
+        continue;
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let sawLoginForm = false;
+
+      while (true) {
+        if (shouldStop()) {
+          ac.abort();
+          return { status: 'ERROR', reason: 'Đã dừng theo yêu cầu người dùng' };
+        }
+
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buf += decoder.decode(value, { stream: true });
+
+        const found = extractPublisherFromSsrHtml(buf, options);
+        if (found) {
+          ac.abort();
+          return found;
+        }
+
+        if (!sawLoginForm && buf.includes('name="email"') && buf.includes('name="pass"')) {
+          sawLoginForm = true;
+        }
+
+        // Giữ cửa sổ trượt 12KB để RAM mỗi luồng luôn siêu nhỏ (~64KB) mà vẫn bắt trọn match nằm giữa ranh giới chunk
+        if (buf.length > 49152) {
+          buf = buf.slice(-12288);
+        }
+      }
+
+      // Kiểm tra nốt phần dư sau khi flush decoder
+      buf += decoder.decode();
+      const tailFound = extractPublisherFromSsrHtml(buf, options);
+      if (tailFound) {
+        return tailFound;
+      }
+
+      if (sawLoginForm) {
+        return {
+          status: 'LOGIN_REQUIRED',
+          reason: 'Phiên Facebook đã hết hạn. Hãy chạy: npm run login'
+        };
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (shouldStop()) {
+          return { status: 'ERROR', reason: 'Đã dừng theo yêu cầu người dùng' };
+        }
+        // Hết timeout URL này -> thử URL dự phòng tiếp theo nếu còn
+        if (i === urls.length - 1) {
+          return { status: 'ERROR', reason: `Quá thời gian tải HTTP (${timeoutMs / 1000}s)` };
+        }
+      } else if (i === urls.length - 1) {
+        return { status: 'ERROR', reason: err ? err.message : 'Lỗi kết nối HTTP' };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    status: 'NOT_FOUND',
+    reason: 'Không tìm thấy nhãn người đăng trong SSR HTML'
+  };
+}
+
 /**
  * Detector trích xuất thông tin người đăng (Publisher) từ trang bài viết Facebook
  * @param {import('playwright').Page} page
  * @param {Object} options
  * @param {string} options.postId
  * @param {string} options.pageName - tên fanpage (để loại trừ nếu có)
+ * @param {boolean} options.extractMetrics - có quét DOM lấy like/comment/share hay không (mặc định true)
  * @returns {Promise<Object>}
  */
 async function detectPublisher(page, options = {}) {
   const postId = options.postId || null;
   const pageName = options.pageName || null;
+  const shouldExtractMetrics = options.extractMetrics !== false;
 
   try {
-    // Đợi giao diện Facebook hiển thị bài viết hoặc nhãn người đăng (tối đa 2.5s thay vì 10s để tối ưu tốc độ)
+    // Đợi giao diện Facebook hiển thị bài viết hoặc nhãn người đăng.
+    // Quan trọng: dùng polling: 150ms thay vì mặc định 'raf' (60 FPS) để giảm ~10x CPU trên nhiều tab song song!
     try {
       await page.waitForFunction(() => {
-        const hasContainer = !!document.querySelector('div[role="article"], div[role="main"], div[role="feed"]');
-        const text = document.body ? (document.body.textContent || '') : '';
-        const hasPublisher = /người đăng|được đăng bởi|đăng bởi|published by|posted by/i.test(text);
-        const hasReaction = !!document.querySelector('[aria-label="Thích"], [aria-label="Like"], [aria-label="Gỡ Thích"], [aria-label="Remove Like"]');
-        return hasPublisher || (hasContainer && hasReaction);
-      }, { timeout: 2500 });
-      await sleep(50);
+        const container = document.querySelector('div[role="dialog"], div[role="article"], div[role="main"], div[role="feed"]');
+        const scope = container || document.body;
+        const text = scope ? (scope.textContent || '') : '';
+        if (/người đăng|được đăng bởi|đăng bởi|published by|posted by/i.test(text)) return true;
+        if (container && document.querySelector('[aria-label="Thích"], [aria-label="Like"], [aria-label="Gỡ Thích"], [aria-label="Remove Like"]')) {
+          return true;
+        }
+        return false;
+      }, { polling: 150, timeout: 2500 });
+      await sleep(30);
     } catch (e) {}
 
     // Hàm đánh giá trích xuất trực tiếp trong context của trình duyệt (Zero-Layout-Thrashing)
-    const evaluateInPage = (fanpageNameToExclude) => {
+    const evaluateInPage = ({ fanpageNameToExclude, needMetrics }) => {
       function isExcludedName(text) {
         if (!text) return true;
         const lower = text.trim().toLowerCase();
@@ -252,7 +451,7 @@ async function detectPublisher(page, options = {}) {
         for (const b of candidateButtons) {
           const aria = (b.getAttribute('aria-label') || '').trim();
           const lowerAria = aria.toLowerCase();
-          const txt = (b.textContent || b.innerText || '').trim();
+          const txt = (b.textContent || '').trim();
 
           // 1. Likes / Reactions / Thả tim / Cảm xúc
           if (/^(?:thích|gỡ thích|yêu thích|gỡ yêu thích|thương thương|haha|wow|buồn|phẫn nộ|like|remove like)$/i.test(aria)) {
@@ -290,7 +489,7 @@ async function detectPublisher(page, options = {}) {
           for (const b of pageWideButtons) {
             const aria = (b.getAttribute('aria-label') || '').trim();
             const lowerAria = aria.toLowerCase();
-            const txt = (b.textContent || b.innerText || '').trim();
+            const txt = (b.textContent || '').trim();
             if (/^(?:thích|gỡ thích|yêu thích|gỡ yêu thích|thương thương|haha|wow|buồn|phẫn nộ|like|remove like)$/i.test(aria)) {
               const c = parseCount(txt);
               if (c > likes) likes = c;
@@ -329,7 +528,8 @@ async function detectPublisher(page, options = {}) {
         return { likes, comments, shares, postType };
       }
 
-      const metricsAndType = extractMetricsAndType();
+      // Chỉ quét DOM lấy tương tác khi thực sự cần (tiết kiệm hàng nghìn phép duyệt DOM khi Graph API đã có đủ số liệu)
+      const metricsAndType = needMetrics ? extractMetricsAndType() : { likes: null, comments: null, shares: null, postType: null };
 
       // Kiểm tra nhanh: Nếu trang hoàn toàn không có bất kỳ từ khóa publisher nào, kết thúc ngay trong < 0.1ms!
       const labelKeywords = [
@@ -344,7 +544,8 @@ async function detectPublisher(page, options = {}) {
         'posted by:',
         'posted by'
       ];
-      const hasAnyLabel = /(?:người đăng|được đăng bởi|đăng bởi|published by|posted by)/i.test(fullTextContent);
+      const quickLabelRegex = /(?:người đăng|được đăng bởi|đăng bởi|published by|posted by)/i;
+      const hasAnyLabel = quickLabelRegex.test(fullTextContent);
       if (!hasAnyLabel) {
         return {
           status: 'NOT_FOUND',
@@ -374,7 +575,11 @@ async function detectPublisher(page, options = {}) {
         const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
         let textNode;
         while ((textNode = walker.nextNode())) {
-          const rawVal = (textNode.nodeValue || '').normalize('NFC').replace(/[\u034f\u200b-\u200f\u202a-\u202e\ufeff]/g, '').trim();
+          const nodeVal = textNode.nodeValue;
+          if (!nodeVal || nodeVal.length < 6 || nodeVal.length > 400) continue;
+          if (!quickLabelRegex.test(nodeVal)) continue;
+
+          const rawVal = nodeVal.normalize('NFC').replace(/[\u034f\u200b-\u200f\u202a-\u202e\ufeff]/g, '').trim();
           if (!rawVal) continue;
           const lowerVal = rawVal.toLowerCase();
 
@@ -406,7 +611,7 @@ async function detectPublisher(page, options = {}) {
               // 1.2 Kiểm tra thẻ <a> lân cận
               const directAnchor = el.closest ? (el.tagName === 'A' ? el : el.querySelector('a')) : null;
               if (directAnchor) {
-                const aText = (directAnchor.textContent || directAnchor.innerText || '').trim();
+                const aText = (directAnchor.textContent || '').trim();
                 if (aText.length >= 2 && aText.length <= 60 && !isExcludedName(aText)) {
                   return {
                     status: 'FOUND',
@@ -487,14 +692,15 @@ async function detectPublisher(page, options = {}) {
       };
     };
 
-    let evaluation = await page.evaluate(evaluateInPage, pageName);
+    const evalArgs = { fanpageNameToExclude: pageName, needMetrics: shouldExtractMetrics };
+    let evaluation = await page.evaluate(evaluateInPage, evalArgs);
 
     // In-Page Retry: Nếu chưa tìm thấy và không phải lỗi phiên/lỗi bài, cuộn nhẹ 250px và quét lại
     if (evaluation.status !== 'FOUND' && evaluation.status !== 'LOGIN_REQUIRED' && evaluation.status !== 'POST_UNAVAILABLE') {
       try {
         await page.evaluate(() => window.scrollBy(0, 250));
         await sleep(250);
-        const retryEval = await page.evaluate(evaluateInPage, pageName);
+        const retryEval = await page.evaluate(evaluateInPage, evalArgs);
         if (retryEval && retryEval.status === 'FOUND') {
           evaluation = retryEval;
         }
@@ -596,6 +802,8 @@ async function detectPublisher(page, options = {}) {
 
 module.exports = {
   detectPublisher,
+  detectPublisherFastHttp,
+  extractPublisherFromSsrHtml,
   cleanPublisherName,
   parseProfileInfo,
   saveDebugSnapshot

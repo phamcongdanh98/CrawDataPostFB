@@ -4,6 +4,7 @@ const { normalizeDateStr, getCanonicalPostUrl } = require('./utils');
 const { PUBLISHER_STATUS, POST_TYPE, SORT_COLUMNS } = require('./constants');
 
 let dbInstance = null;
+let cachedStmts = {};
 
 /**
  * Lấy hoặc khởi tạo instance kết nối SQLite
@@ -14,10 +15,12 @@ function getDb() {
     // Tối ưu hóa SQLite cho tốc độ và an toàn cao
     dbInstance.pragma('journal_mode = WAL');
     dbInstance.pragma('synchronous = NORMAL');
+    dbInstance.pragma('busy_timeout = 5000');
     dbInstance.pragma('temp_store = MEMORY');
     dbInstance.pragma('cache_size = -64000'); // 64MB RAM page cache
     dbInstance.pragma('mmap_size = 268435456'); // 256MB memory map
     initSchema(dbInstance);
+    cachedStmts = {};
   }
   return dbInstance;
 }
@@ -276,33 +279,35 @@ function updatePublisherResult(id, result) {
   const db = getDb();
   const now = new Date().toISOString();
 
-  const stmt = db.prepare(`
-    UPDATE posts SET
-      publisher_status = @status,
-      publisher_id = COALESCE(@publisher_id, publisher_id),
-      publisher_name = COALESCE(@publisher_name, publisher_name),
-      publisher_profile_url = COALESCE(@publisher_profile_url, publisher_profile_url),
-      publisher_raw_text = COALESCE(@publisher_raw_text, publisher_raw_text),
-      publisher_method = COALESCE(@publisher_method, publisher_method),
-      publisher_checked_at = @now,
-      -- Số liệu Graph API là nguồn chuẩn: số cào từ trang web chỉ dùng để bù khi Graph chưa có (= 0),
-      -- không ghi đè số Graph và không ghi số 0 (trang web hay đếm thiếu reaction / đọc nhầm khối khác)
-      likes_count = CASE WHEN COALESCE(likes_count, 0) = 0 AND @likes > 0 THEN @likes ELSE likes_count END,
-      comments_count = CASE WHEN COALESCE(comments_count, 0) = 0 AND @comments > 0 THEN @comments ELSE comments_count END,
-      shares_count = CASE WHEN COALESCE(shares_count, 0) = 0 AND @shares > 0 THEN @shares ELSE shares_count END,
-      post_type = CASE
-        WHEN post_type = 'SHARED' THEN 'SHARED'
-        WHEN @post_type = 'SHARED' THEN 'SHARED'
-        WHEN @post_type IS NOT NULL AND @post_type != '' THEN @post_type
-        ELSE post_type
-      END,
-      attempt_count = attempt_count + 1,
-      last_error = @last_error,
-      updated_at = @now
-    WHERE id = @id
-  `);
+  if (!cachedStmts.updatePublisherResult) {
+    cachedStmts.updatePublisherResult = db.prepare(`
+      UPDATE posts SET
+        publisher_status = @status,
+        publisher_id = COALESCE(@publisher_id, publisher_id),
+        publisher_name = COALESCE(@publisher_name, publisher_name),
+        publisher_profile_url = COALESCE(@publisher_profile_url, publisher_profile_url),
+        publisher_raw_text = COALESCE(@publisher_raw_text, publisher_raw_text),
+        publisher_method = COALESCE(@publisher_method, publisher_method),
+        publisher_checked_at = @now,
+        -- Số liệu Graph API là nguồn chuẩn: số cào từ trang web chỉ dùng để bù khi Graph chưa có (= 0),
+        -- không ghi đè số Graph và không ghi số 0 (trang web hay đếm thiếu reaction / đọc nhầm khối khác)
+        likes_count = CASE WHEN COALESCE(likes_count, 0) = 0 AND @likes > 0 THEN @likes ELSE likes_count END,
+        comments_count = CASE WHEN COALESCE(comments_count, 0) = 0 AND @comments > 0 THEN @comments ELSE comments_count END,
+        shares_count = CASE WHEN COALESCE(shares_count, 0) = 0 AND @shares > 0 THEN @shares ELSE shares_count END,
+        post_type = CASE
+          WHEN post_type = 'SHARED' THEN 'SHARED'
+          WHEN @post_type = 'SHARED' THEN 'SHARED'
+          WHEN @post_type IS NOT NULL AND @post_type != '' THEN @post_type
+          ELSE post_type
+        END,
+        attempt_count = attempt_count + 1,
+        last_error = @last_error,
+        updated_at = @now
+      WHERE id = @id
+    `);
+  }
 
-  stmt.run({
+  cachedStmts.updatePublisherResult.run({
     id,
     status: result.status,
     publisher_id: result.id || null,
@@ -609,7 +614,10 @@ function getSyncBatches() {
  */
 function getPostById(id) {
   const db = getDb();
-  return db.prepare(`SELECT * FROM posts WHERE id = ?`).get(id);
+  if (!cachedStmts.getPostById) {
+    cachedStmts.getPostById = db.prepare(`SELECT * FROM posts WHERE id = ?`);
+  }
+  return cachedStmts.getPostById.get(id);
 }
 
 /**

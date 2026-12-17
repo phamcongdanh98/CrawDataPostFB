@@ -7,7 +7,9 @@ dotenv.config();
 const ROOT_DIR = path.resolve(__dirname, '..');
 const DATA_DIR = path.resolve(ROOT_DIR, 'data');
 const DEBUG_DIR = path.resolve(ROOT_DIR, 'debug');
-const DB_PATH = path.resolve(DATA_DIR, 'facebook-stat.sqlite');
+const DB_PATH = process.env.DB_PATH
+  ? path.resolve(ROOT_DIR, process.env.DB_PATH)
+  : path.resolve(DATA_DIR, 'facebook-stat.sqlite');
 
 // Đảm bảo các thư mục cần thiết tồn tại
 if (!fs.existsSync(DATA_DIR)) {

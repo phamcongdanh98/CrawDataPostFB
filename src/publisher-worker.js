@@ -1,7 +1,7 @@
 const config = require('./config');
 const db = require('./db');
-const { getBrowserContext, closeBrowserContext, checkPageLogin } = require('./facebook-browser');
-const { detectPublisher } = require('./publisher-detector');
+const { getBrowserContext, closeBrowserContext, checkPageLogin, extractFacebookCookies, invalidateCookieCache } = require('./facebook-browser');
+const { detectPublisher, detectPublisherFastHttp } = require('./publisher-detector');
 const { sleep, getRandomDelay, truncate } = require('./utils');
 
 // Trạng thái Job toàn cục trong bộ nhớ (In-memory state cho Dashboard polling)
@@ -73,6 +73,7 @@ function getCandidateUrls(post) {
 }
 
 const POST_ATTEMPT_TIMEOUT_MS = 45000;
+const PAGE_RECYCLE_INTERVAL = 35; // Tái chế tab Chromium sau mỗi 35 bài để giải phóng V8 heap & chống lag GC
 
 /**
  * Đóng tab an toàn với timeout ngắn để tránh treo khi renderer bị đóng băng
@@ -139,10 +140,19 @@ async function processSinglePost(pageOrContext, post, options = {}) {
         console.warn(`[Publisher] Cảnh báo kết nối: ${gotoErr.message}. Tiếp tục trích xuất...`);
       }
 
+      // Chỉ quét DOM lấy tương tác khi bài chưa có số liệu từ Graph API (tiết kiệm hàng nghìn phép duyệt DOM)
+      const needMetrics = options.extractMetrics !== undefined
+        ? Boolean(options.extractMetrics)
+        : ((post.likes_count || 0) === 0 && (post.comments_count || 0) === 0 && (post.shares_count || 0) === 0);
+
       // Chạy detector trích xuất publisher
       result = await detectPublisher(page, {
-        postId: post.id
+        postId: post.id,
+        extractMetrics: needMetrics
       });
+
+      // Dừng ngay việc tải tiếp ảnh/comment/script ngầm của Facebook sau khi đã trích xuất xong
+      await page.evaluate(() => { try { window.stop(); } catch (e) {} }).catch(() => {});
 
       if (result.status === 'FOUND' || result.status === 'LOGIN_REQUIRED' || result.status === 'POST_UNAVAILABLE') {
         break;
@@ -221,20 +231,52 @@ async function runPublisherWorker(options = {}) {
   jobState.total = postsToProcess.length;
   jobState.startTime = Date.now();
 
-  console.log(`[Worker] Bắt đầu xử lý ${postsToProcess.length} bài viết (concurrency: ${config.FB_CONCURRENCY})...`);
+  console.log(`[Worker] Bắt đầu xử lý ${postsToProcess.length} bài viết (concurrency: ${config.FB_CONCURRENCY}, chế độ siêu nhẹ HTTP SSR + Fallback Chromium)...`);
 
-  let context = null;
+  let fastHttpCount = 0;
+  let browserFallbackCount = 0;
+
+  function recordResult(workerLabel, post, postPreview, postResult) {
+    // Cập nhật Database ngay lập tức (dùng cached prepared statement)
+    db.updatePublisherResult(post.id, postResult);
+
+    // Cập nhật thống kê in-memory
+    jobState.processed++;
+    jobState.lastStatus = postResult.status;
+
+    if (postResult.status === 'FOUND') {
+      jobState.found++;
+      jobState.currentPublisher = postResult.name;
+      console.log(`[Publisher] [${workerLabel}] ${jobState.processed}/${jobState.total} - FOUND: ${postResult.name} | ${postPreview}`);
+    } else if (postResult.status === 'NOT_FOUND') {
+      jobState.notFound++;
+      console.log(`[Publisher] [${workerLabel}] ${jobState.processed}/${jobState.total} - NOT_FOUND | ${postPreview}`);
+    } else if (postResult.status === 'LOGIN_REQUIRED') {
+      jobState.errors++;
+      jobState.error = 'Phiên Facebook đã hết hạn. Hãy chạy: npm run login';
+      jobState.stopRequested = true;
+      invalidateCookieCache();
+      console.error('[Publisher] PHÁT HIỆN HẾT PHIÊN ĐĂNG NHẬP. Dừng toàn bộ tiến trình.');
+      console.error('[Publisher] Hãy chạy: npm run login');
+    } else {
+      jobState.errors++;
+      console.log(`[Publisher] [${workerLabel}] ${jobState.processed}/${jobState.total} - ${postResult.status}: ${postResult.reason || ''} | ${postPreview}`);
+    }
+
+    if (typeof options.onProgress === 'function') {
+      options.onProgress({ ...jobState });
+    }
+  }
 
   try {
-    context = await getBrowserContext({ headless: config.FB_HEADLESS });
-
-    // Kiểm tra ban đầu xem đã có session Facebook chưa (ưu tiên đọc cookie c_user siêu tốc, không bị nghẽn mạng)
-    const cookies = await context.cookies();
-    const hasCUser = cookies.some(c => c.name === 'c_user');
+    // BƯỚC 1: Trích xuất Cookie phiên đăng nhập từ fb-profile (mở Chromium ~0.5s rồi đóng ngay để giải phóng 100% RAM/CPU)
+    const { cookieHeader, hasCUser } = await extractFacebookCookies({ closeAfter: true });
 
     if (!hasCUser) {
+      let context = null;
       let testPage = null;
       try {
+        context = await getBrowserContext({ headless: config.FB_HEADLESS });
         testPage = await context.newPage();
         await testPage.goto('https://www.facebook.com/', { waitUntil: 'commit', timeout: 10000 });
         const initialLogin = await checkPageLogin(testPage);
@@ -249,130 +291,177 @@ async function runPublisherWorker(options = {}) {
         console.warn('[Worker] Cảnh báo kiểm tra trang chủ ban đầu:', e.message, 'Tiến hành xử lý trực tiếp bài viết...');
       } finally {
         if (testPage) await testPage.close().catch(() => {});
+        await closeBrowserContext();
       }
     }
 
-    // Thiết lập hàng đợi cho concurrency pool
-    let currentIndex = 0;
-    const activeWorkers = [];
+    // BƯỚC 2 (FAST-PATH): Quét siêu tốc bằng HTTP Streaming (không chạy Chromium/React, ~1-3% CPU, ~60MB RAM)
+    const fallbackPosts = [];
+    if (cookieHeader && hasCUser) {
+      let fastIndex = 0;
+      const fastConcurrency = Math.min(config.FB_CONCURRENCY, postsToProcess.length);
 
-    async function workerTask(workerId) {
-      let workerPage = null;
-      try {
-        workerPage = await context.newPage();
-        workerPage.setDefaultTimeout(25000);
-        workerPage.setDefaultNavigationTimeout(25000);
+      async function fastWorkerTask(workerId) {
+        // Khởi động lệch pha nhẹ để tránh dồn request cùng 1 mili-giây
+        if (workerId > 1) {
+          await sleep((workerId - 1) * 80);
+        }
 
-        while (currentIndex < postsToProcess.length && !jobState.stopRequested) {
-          const index = currentIndex++;
-          const post = postsToProcess[index];
+        while (fastIndex < postsToProcess.length && !jobState.stopRequested) {
+          const idx = fastIndex++;
+          const post = postsToProcess[idx];
           const postPreview = truncate(post.message || `Post ID: ${post.id}`, 60);
-
           jobState.currentPostMessage = postPreview;
 
-          let attempt = 0;
-          let postResult = null;
+          const urls = getCandidateUrls(post);
+          const fastResult = await detectPublisherFastHttp(urls, cookieHeader, {
+            postId: post.id,
+            timeoutMs: 15000,
+            shouldStop: () => jobState.stopRequested
+          });
 
-          while (attempt < config.FB_MAX_RETRIES && !jobState.stopRequested) {
-            attempt++;
-            try {
-              postResult = await runWithTimeout(
-                processSinglePost(workerPage, post, { shouldStop: () => jobState.stopRequested }),
-                POST_ATTEMPT_TIMEOUT_MS,
-                `Quá thời gian xử lý bài viết (${POST_ATTEMPT_TIMEOUT_MS / 1000}s)`
-              );
-            } catch (timeoutErr) {
-              postResult = {
-                status: 'ERROR',
-                reason: timeoutErr.message
-              };
-            }
+          if (jobState.stopRequested) break;
 
-            // Dừng ngay nếu không phải lỗi hệ thống/mạng (NOT_FOUND được coi là kết quả hợp lệ, không retry lãng phí)
-            if (postResult.status !== 'ERROR') {
-              break;
-            }
-
-            // Khi gặp lỗi timeout hoặc tab bị đơ, đóng tab cũ và mở tab mới để tránh kẹt các bài sau
-            await safeClosePage(workerPage);
-            workerPage = null;
-            if (!jobState.stopRequested) {
-              try {
-                workerPage = await context.newPage();
-                workerPage.setDefaultTimeout(25000);
-                workerPage.setDefaultNavigationTimeout(25000);
-              } catch (recreateErr) {
-                console.warn(`[Publisher] [Worker ${workerId}] Không thể tạo tab mới:`, recreateErr.message);
-                break;
-              }
-            }
-
-            // Chỉ retry khi gặp lỗi mạng/timeout ERROR
-            if (attempt < config.FB_MAX_RETRIES && !jobState.stopRequested) {
-              console.warn(`[Publisher] Bài ${post.id} gặp sự cố mạng (lần ${attempt}/${config.FB_MAX_RETRIES}): ${postResult.reason}. Thử lại...`);
-              await sleep(300);
-            }
-          }
-
-          if (!postResult) {
-            postResult = { status: 'ERROR', reason: 'Không thể khởi tạo tab xử lý' };
-          }
-
-          // Cập nhật Database ngay lập tức
-          db.updatePublisherResult(post.id, postResult);
-
-          // Cập nhật thống kê in-memory
-          jobState.processed++;
-          jobState.lastStatus = postResult.status;
-
-          if (postResult.status === 'FOUND') {
-            jobState.found++;
-            jobState.currentPublisher = postResult.name;
-            console.log(`[Publisher] [Worker ${workerId}] ${jobState.processed}/${jobState.total} - FOUND: ${postResult.name} | ${postPreview}`);
-          } else if (postResult.status === 'NOT_FOUND') {
-            jobState.notFound++;
-            console.log(`[Publisher] [Worker ${workerId}] ${jobState.processed}/${jobState.total} - NOT_FOUND | ${postPreview}`);
-          } else if (postResult.status === 'LOGIN_REQUIRED') {
-            jobState.errors++;
-            jobState.error = 'Phiên Facebook đã hết hạn. Hãy chạy: npm run login';
-            jobState.stopRequested = true;
-            console.error('[Publisher] PHÁT HIỆN HẾT PHIÊN ĐĂNG NHẬP. Dừng toàn bộ tiến trình.');
-            console.error('[Publisher] Hãy chạy: npm run login');
-            break;
+          if (
+            fastResult.status === 'FOUND' ||
+            fastResult.status === 'LOGIN_REQUIRED' ||
+            fastResult.status === 'POST_UNAVAILABLE' ||
+            (fastResult.status === 'NOT_FOUND' && fastResult.isReel)
+          ) {
+            fastHttpCount++;
+            recordResult(`Fast ${workerId}`, post, postPreview, fastResult);
+            if (fastResult.status === 'LOGIN_REQUIRED') break;
           } else {
-            jobState.errors++;
-            console.log(`[Publisher] [Worker ${workerId}] ${jobState.processed}/${jobState.total} - ${postResult.status}: ${postResult.reason || ''} | ${postPreview}`);
+            // Đưa vào hàng đợi dự phòng để Chromium kiểm tra lại các bài đặc biệt cần render JS
+            fallbackPosts.push(post);
           }
 
-          if (typeof options.onProgress === 'function') {
-            options.onProgress({ ...jobState });
-          }
-
-          // Random delay giữa các bài để đảm bảo an toàn, ổn định
-          if (!jobState.stopRequested && currentIndex < postsToProcess.length) {
+          if (!jobState.stopRequested && fastIndex < postsToProcess.length) {
             const delay = getRandomDelay(config.FB_DELAY_MIN_MS, config.FB_DELAY_MAX_MS);
             await sleep(delay);
           }
         }
-      } finally {
-        await safeClosePage(workerPage);
       }
+
+      const fastWorkers = [];
+      for (let i = 1; i <= fastConcurrency; i++) {
+        fastWorkers.push(fastWorkerTask(i));
+      }
+      await Promise.all(fastWorkers);
+    } else {
+      fallbackPosts.push(...postsToProcess);
     }
 
-    // Khởi tạo các workers đồng thời
-    const concurrency = Math.min(config.FB_CONCURRENCY, postsToProcess.length);
-    for (let i = 1; i <= concurrency; i++) {
-      activeWorkers.push(workerTask(i));
-    }
+    // BƯỚC 3 (LAZY FALLBACK): Chỉ khởi chạy Chromium tối ưu cho những bài hiếm gặp chưa đọc được qua HTTP SSR
+    if (fallbackPosts.length > 0 && !jobState.stopRequested) {
+      // Giới hạn tối đa 4 tab Chromium cùng lúc khi fallback để đảm bảo máy luôn mượt
+      const browserConcurrency = Math.min(config.FB_CONCURRENCY, fallbackPosts.length, 4);
+      console.log(`[Worker] Chuyển ${fallbackPosts.length} bài đặc biệt sang Chromium dự phòng (${browserConcurrency} luồng tối ưu)...`);
 
-    await Promise.all(activeWorkers);
+      const context = await getBrowserContext({ headless: config.FB_HEADLESS });
+      let currentIndex = 0;
+
+      async function browserWorkerTask(workerId) {
+        if (workerId > 1) {
+          await sleep((workerId - 1) * 250);
+        }
+
+        let workerPage = null;
+        let pagesHandledOnTab = 0;
+
+        async function openFreshTab() {
+          await safeClosePage(workerPage);
+          workerPage = await context.newPage();
+          workerPage.setDefaultTimeout(25000);
+          workerPage.setDefaultNavigationTimeout(25000);
+          pagesHandledOnTab = 0;
+        }
+
+        try {
+          await openFreshTab();
+
+          while (currentIndex < fallbackPosts.length && !jobState.stopRequested) {
+            // Tái chế tab định kỳ để giải phóng V8 heap và tránh GC làm lag hệ thống
+            if (pagesHandledOnTab >= PAGE_RECYCLE_INTERVAL) {
+              await openFreshTab();
+            }
+
+            const index = currentIndex++;
+            const post = fallbackPosts[index];
+            const postPreview = truncate(post.message || `Post ID: ${post.id}`, 60);
+            jobState.currentPostMessage = postPreview;
+
+            let attempt = 0;
+            let postResult = null;
+
+            while (attempt < config.FB_MAX_RETRIES && !jobState.stopRequested) {
+              attempt++;
+              try {
+                postResult = await runWithTimeout(
+                  processSinglePost(workerPage, post, { shouldStop: () => jobState.stopRequested }),
+                  POST_ATTEMPT_TIMEOUT_MS,
+                  `Quá thời gian xử lý bài viết (${POST_ATTEMPT_TIMEOUT_MS / 1000}s)`
+                );
+              } catch (timeoutErr) {
+                postResult = {
+                  status: 'ERROR',
+                  reason: timeoutErr.message
+                };
+              }
+
+              if (postResult.status !== 'ERROR') {
+                break;
+              }
+
+              // Khi gặp lỗi timeout hoặc tab bị đơ, đóng tab cũ và mở tab mới
+              try {
+                if (!jobState.stopRequested) {
+                  await openFreshTab();
+                }
+              } catch (recreateErr) {
+                console.warn(`[Publisher] [Browser ${workerId}] Không thể tạo tab mới:`, recreateErr.message);
+                break;
+              }
+
+              if (attempt < config.FB_MAX_RETRIES && !jobState.stopRequested) {
+                console.warn(`[Publisher] Bài ${post.id} gặp sự cố mạng (lần ${attempt}/${config.FB_MAX_RETRIES}): ${postResult.reason}. Thử lại...`);
+                await sleep(300);
+              }
+            }
+
+            pagesHandledOnTab++;
+
+            if (!postResult) {
+              postResult = { status: 'ERROR', reason: 'Không thể khởi tạo tab xử lý' };
+            }
+
+            browserFallbackCount++;
+            recordResult(`Browser ${workerId}`, post, postPreview, postResult);
+            if (postResult.status === 'LOGIN_REQUIRED') break;
+
+            if (!jobState.stopRequested && currentIndex < fallbackPosts.length) {
+              const delay = getRandomDelay(config.FB_DELAY_MIN_MS, config.FB_DELAY_MAX_MS);
+              await sleep(delay);
+            }
+          }
+        } finally {
+          await safeClosePage(workerPage);
+        }
+      }
+
+      const activeWorkers = [];
+      for (let i = 1; i <= browserConcurrency; i++) {
+        activeWorkers.push(browserWorkerTask(i));
+      }
+      await Promise.all(activeWorkers);
+    }
   } catch (err) {
     jobState.error = err.message;
     console.error('[Worker] Lỗi nghiêm trọng trong quá trình xử lý:', err);
   } finally {
     jobState.isRunning = false;
     await Promise.race([closeBrowserContext(), sleep(5000)]).catch(() => {});
-    console.log(`[Worker] Kết thúc tiến trình. Xử lý: ${jobState.processed}/${jobState.total} (FOUND: ${jobState.found}, NOT_FOUND: ${jobState.notFound}, Lỗi: ${jobState.errors})`);
+    console.log(`[Worker] Kết thúc tiến trình. Xử lý: ${jobState.processed}/${jobState.total} (FOUND: ${jobState.found}, NOT_FOUND: ${jobState.notFound}, Lỗi: ${jobState.errors} | Fast-HTTP: ${fastHttpCount}, Browser-Fallback: ${browserFallbackCount})`);
   }
 
   return { ...jobState };
@@ -382,5 +471,6 @@ module.exports = {
   runPublisherWorker,
   getJobState,
   stopJob,
-  processSinglePost
+  processSinglePost,
+  getCandidateUrls
 };

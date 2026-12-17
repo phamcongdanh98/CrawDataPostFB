@@ -3,6 +3,31 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 
+// Cách ly hoàn toàn DB test và sao lưu .env thật để npm test không làm hỏng dữ liệu thật của người dùng
+const TEST_ROOT_DIR = path.resolve(__dirname, '..');
+const ENV_FILE_PATH = path.resolve(TEST_ROOT_DIR, '.env');
+const HAD_ORIGINAL_ENV = fs.existsSync(ENV_FILE_PATH);
+const ORIGINAL_ENV_CONTENT = HAD_ORIGINAL_ENV ? fs.readFileSync(ENV_FILE_PATH, 'utf8') : null;
+const TEST_DB_FILE = path.resolve(TEST_ROOT_DIR, 'data', `.test-run-${Date.now()}.sqlite`);
+process.env.DB_PATH = TEST_DB_FILE;
+
+function restoreTestEnvironment() {
+  try {
+    if (HAD_ORIGINAL_ENV) {
+      fs.writeFileSync(ENV_FILE_PATH, ORIGINAL_ENV_CONTENT, 'utf8');
+    } else if (fs.existsSync(ENV_FILE_PATH)) {
+      fs.unlinkSync(ENV_FILE_PATH);
+    }
+  } catch (e) {}
+
+  for (const suffix of ['', '-shm', '-wal']) {
+    try {
+      const f = TEST_DB_FILE + suffix;
+      if (fs.existsSync(f)) fs.unlinkSync(f);
+    } catch (e) {}
+  }
+}
+
 let totalTests = 0;
 let passedTests = 0;
 let failedTests = 0;
@@ -167,6 +192,22 @@ async function runAllTests() {
     assert.strictEqual(resUser.profileUrl, 'https://www.facebook.com/johndoe');
   });
 
+  await test('extractPublisherFromSsrHtml bóc tách chuẩn từ JSON SSR tiếng Việt & tiếng Anh', () => {
+    const mockSsrVi = '..."__isActor":"User","id":"100006954398455","url":"https:\\/\\/www.facebook.com\\/danhpham100898","profile_url":"https:\\/\\/www.facebook.com\\/danhpham100898","__isNode":"User"},"text":"Ng\\u01b0\\u1eddi \\u0111\\u0103ng: Danh Ph\\u1ea1m"},"tooltip_icon":"...';
+    const resVi = detector.extractPublisherFromSsrHtml(mockSsrVi);
+    assert.strictEqual(resVi.status, 'FOUND');
+    assert.strictEqual(resVi.name, 'Danh Phạm');
+    assert.strictEqual(resVi.id, '100006954398455');
+    assert.strictEqual(resVi.profileUrl, 'https://www.facebook.com/danhpham100898');
+    assert.strictEqual(resVi.method, 'http-ssr-stream');
+
+    const mockSsrEn = '..."__typename":"User","id":"61586206622997","profile_url":"https:\\/\\/www.facebook.com\\/profile.php?id=61586206622997"},"text":"Published by John Doe"}...';
+    const resEn = detector.extractPublisherFromSsrHtml(mockSsrEn);
+    assert.strictEqual(resEn.status, 'FOUND');
+    assert.strictEqual(resEn.name, 'John Doe');
+    assert.strictEqual(resEn.id, '61586206622997');
+  });
+
   // 4. DATABASE OPERATIONS
   describe('4. Cơ sở dữ liệu SQLite (src/db.js)');
   const db = require('../src/db');
@@ -213,10 +254,36 @@ async function runAllTests() {
     const postAfterFound = db.getPostById(testPostId);
     assert.strictEqual(postAfterFound.publisher_name, 'Tester Admin');
     assert.strictEqual(postAfterFound.publisher_status, 'FOUND');
-    assert.strictEqual(postAfterFound.likes_count, 116, 'likes_count phải là 116 cập nhật từ crawler');
-    assert.strictEqual(postAfterFound.comments_count, 19, 'comments_count phải là 19 cập nhật từ crawler');
-    assert.strictEqual(postAfterFound.shares_count, 25, 'shares_count phải là 25 cập nhật từ crawler');
+    // Số liệu từ Graph API (> 0) là nguồn chuẩn, crawler không được ghi đè
+    assert.strictEqual(postAfterFound.likes_count, 10, 'likes_count phải giữ nguyên số 10 từ Graph API');
+    assert.strictEqual(postAfterFound.comments_count, 5, 'comments_count phải giữ nguyên số 5 từ Graph API');
+    assert.strictEqual(postAfterFound.shares_count, 2, 'shares_count phải giữ nguyên số 2 từ Graph API');
     assert.strictEqual(postAfterFound.post_type, 'SHARED', 'post_type phải là SHARED');
+
+    // 2.1 Kiểm tra khi bài có số liệu Graph API = 0 thì crawler vẫn bù số liệu thành công
+    const zeroPostId = 'test_post_zero_' + Date.now();
+    db.upsertPost({
+      id: zeroPostId,
+      page_id: 'page_123',
+      message: 'Bài thử nghiệm bù số liệu',
+      created_time: '2026-09-09T09:00:00Z',
+      permalink_url: 'https://facebook.com/' + zeroPostId,
+      likes_count: 0,
+      comments_count: 0,
+      shares_count: 0,
+      sync_batch_id: batchId
+    });
+    db.updatePublisherResult(zeroPostId, {
+      status: 'FOUND',
+      name: 'Tester Admin',
+      likes: 116,
+      comments: 19,
+      shares: 25
+    });
+    const zeroPostAfter = db.getPostById(zeroPostId);
+    assert.strictEqual(zeroPostAfter.likes_count, 116, 'likes_count phải được bù 116 khi Graph API = 0');
+    assert.strictEqual(zeroPostAfter.comments_count, 19, 'comments_count phải được bù 19 khi Graph API = 0');
+    assert.strictEqual(zeroPostAfter.shares_count, 25, 'shares_count phải được bù 25 khi Graph API = 0');
 
     // 3. Upsert lại với tương tác mới (Graph API sync lại)
     const res2 = db.upsertPost({
@@ -955,12 +1022,12 @@ async function runAllTests() {
     assert.strictEqual(pages.some(p => p.id === testPageId2), false);
   });
 
-  // Dọn dẹp dữ liệu test trong SQLite và đóng testServer
+  // Dọn dẹp dữ liệu test, đóng SQLite + testServer và khôi phục .env gốc
   try {
-    db.getDb().prepare("DELETE FROM posts WHERE id LIKE 'test_%' OR page_id LIKE 'page_test_%'").run();
-    db.getDb().prepare("DELETE FROM users WHERE email LIKE '%@example.com'").run();
+    db.getDb().close();
   } catch (e) {}
   await new Promise(resolve => testServer.close(resolve));
+  restoreTestEnvironment();
 
   console.log('\n====================================================');
   console.log(`📊 TỔNG KẾT KIỂM THỬ: ${passedTests}/${totalTests} TESTS PASS`);
@@ -974,6 +1041,7 @@ async function runAllTests() {
 }
 
 runAllTests().catch(err => {
+  restoreTestEnvironment();
   console.error('Fatal Test Runner Error:', err);
   process.exit(1);
 });

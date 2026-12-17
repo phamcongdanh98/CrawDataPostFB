@@ -5,8 +5,8 @@ const config = require('./config');
 const db = require('./db');
 const { syncPosts, detectPublishers, syncAll, getJobState, stopJob } = require('./sync-service');
 const { isValidDateFormat, isDateRangeValid, formatVNDate, escapeCsvField, truncate, normalizeDateStr } = require('./utils');
-const { getBrowserContext, closeBrowserContext, checkPageLogin } = require('./facebook-browser');
-const { detectPublisher } = require('./publisher-detector');
+const { getBrowserContext, closeBrowserContext, checkPageLogin, extractFacebookCookies } = require('./facebook-browser');
+const { detectPublisher, detectPublisherFastHttp } = require('./publisher-detector');
 const { resolvePageAccessToken } = require('./token-resolver');
 const { testTelegramConnection } = require('./telegram-service');
 const autoSyncScheduler = require('./auto-sync-scheduler');
@@ -764,11 +764,35 @@ app.post('/api/posts/:id/rescan', async (req, res) => {
       return res.status(404).json({ error: 'Không tìm thấy bài viết trong cơ sở dữ liệu.' });
     }
 
-    const { processSinglePost } = require('./publisher-worker');
-    context = await getBrowserContext({ headless: config.FB_HEADLESS });
-    page = await context.newPage();
+    const { processSinglePost, getCandidateUrls } = require('./publisher-worker');
+    let result = null;
 
-    const result = await processSinglePost(page, post);
+    // Thử Fast-HTTP SSR trước (~1s, không cần mở tab Chromium)
+    try {
+      const { cookieHeader, hasCUser } = await extractFacebookCookies({ closeAfter: true });
+      if (cookieHeader && hasCUser) {
+        const fastRes = await detectPublisherFastHttp(getCandidateUrls(post), cookieHeader, {
+          postId: post.id,
+          timeoutMs: 12000
+        });
+        if (
+          fastRes.status === 'FOUND' ||
+          fastRes.status === 'LOGIN_REQUIRED' ||
+          fastRes.status === 'POST_UNAVAILABLE' ||
+          (fastRes.status === 'NOT_FOUND' && fastRes.isReel)
+        ) {
+          result = fastRes;
+        }
+      }
+    } catch (e) {}
+
+    // Chỉ mở Chromium khi bài đặc biệt không trích xuất được qua HTTP SSR
+    if (!result) {
+      context = await getBrowserContext({ headless: config.FB_HEADLESS });
+      page = await context.newPage();
+      result = await processSinglePost(page, post);
+    }
+
     db.updatePublisherResult(post.id, result);
     const updatedPost = db.getPostById(postId);
 

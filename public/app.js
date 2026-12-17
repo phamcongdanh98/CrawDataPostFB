@@ -601,8 +601,6 @@ async function selectFanpage(pageId) {
       await fetchFanpages();
       await checkConfigStatus();
       fetchPosts();
-      fetchStats();
-      fetchChartData();
       fetchPublishers();
       fetchBatches();
     } else {
@@ -1087,7 +1085,13 @@ function updateStatsFilterBanner(isFiltering) {
   banner.style.display = 'flex';
 }
 
+let statsAbortController = null;
+let postsAbortController = null;
+let chartAbortController = null;
+
 async function fetchStats() {
+  if (statsAbortController) statsAbortController.abort();
+  statsAbortController = new AbortController();
   try {
     const params = new URLSearchParams();
     if (state.pageId) params.set('pageId', state.pageId);
@@ -1117,7 +1121,7 @@ async function fetchStats() {
 
     const queryString = params.toString();
     const url = queryString ? `/api/stats?${queryString}` : '/api/stats';
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: statsAbortController.signal });
     const data = await res.json();
 
     const total = data.totalPosts || 0;
@@ -1173,6 +1177,7 @@ async function fetchStats() {
       fetchChartData();
     }
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     console.error('Lỗi khi tải số liệu thống kê:', err);
   }
 }
@@ -1263,8 +1268,11 @@ async function fetchPosts() {
     </tr>
   `;
 
+  if (postsAbortController) postsAbortController.abort();
+  postsAbortController = new AbortController();
+
   try {
-    const res = await fetch(`/api/posts?${params.toString()}`);
+    const res = await fetch(`/api/posts?${params.toString()}`, { signal: postsAbortController.signal });
     const data = await res.json();
 
     state.totalPages = data.totalPages || 1;
@@ -1277,6 +1285,7 @@ async function fetchPosts() {
       btnExportExcelFilteredText.textContent = `Xuất Excel (${totalCount.toLocaleString()} bài)`;
     }
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     postsTableBody.innerHTML = `
       <tr>
         <td colspan="8" class="empty-cell text-danger">
@@ -1325,6 +1334,8 @@ function renderPostsTable(items) {
     updateBatchActionBar();
     return;
   }
+
+  const fragment = document.createDocumentFragment();
 
   items.forEach((p) => {
     const tr = document.createElement('tr');
@@ -1498,9 +1509,10 @@ function renderPostsTable(items) {
     const msgCell = tr.querySelector('.cell-message-click');
     if (msgCell) msgCell.addEventListener('click', openDetail);
 
-    postsTableBody.appendChild(tr);
+    fragment.appendChild(tr);
   });
 
+  postsTableBody.appendChild(fragment);
   updateBatchActionBar();
 }
 
@@ -1592,8 +1604,6 @@ if (filterMediaType) {
     state.page = 1;
     updateExportLinks();
     fetchPosts();
-    fetchStats();
-    fetchChartData();
   });
 }
 
@@ -1677,7 +1687,7 @@ if (btnBatchRescanSelected) {
         showToast({ type: 'danger', title: 'Lỗi', message: data.error || 'Không thể quét lại' });
       } else {
         showToast({ type: 'success', title: 'Đã bắt đầu', message: data.message });
-        startPollingJobState();
+        startJobPolling();
       }
     } catch (err) {
       showToast({ type: 'danger', title: 'Lỗi kết nối', message: err.message });
@@ -1702,7 +1712,7 @@ if (btnBatchRescanNotFound) {
         showToast({ type: 'danger', title: 'Lỗi', message: data.error || 'Không thể bắt đầu' });
       } else {
         showToast({ type: 'success', title: 'Đã bắt đầu', message: 'Đang quét lại tất cả các bài chưa nhận diện được người đăng...' });
-        startPollingJobState();
+        startJobPolling();
       }
     } catch (err) {
       showToast({ type: 'danger', title: 'Lỗi kết nối', message: err.message });
@@ -2414,11 +2424,14 @@ function startJobPolling() {
 
   const progChip = document.getElementById('progConcurrencyChip');
   if (progChip) {
-    const c = document.getElementById('settingConcurrency')?.value || '10';
-    progChip.textContent = `⚡ Đa luồng: ${c} luồng`;
+    const c = document.getElementById('settingConcurrency')?.value || '6';
+    progChip.textContent = `⚡ Siêu nhẹ: ${c} luồng`;
   }
 
+  let isPollingInFlight = false;
   state.pollingInterval = setInterval(async () => {
+    if (isPollingInFlight) return;
+    isPollingInFlight = true;
     try {
       const res = await fetch('/api/status');
       const status = await res.json();
@@ -2428,8 +2441,19 @@ function startJobPolling() {
         const current = status.processed !== undefined ? status.processed : (status.current || 0);
         const pct = total > 0 ? Math.round((current / total) * 100) : 0;
 
+        let speedInfo = '';
+        if (status.startTime && current > 0) {
+          const elapsedSec = Math.max(1, (Date.now() - status.startTime) / 1000);
+          const rate = current / elapsedSec;
+          const remainingSec = total > current ? Math.round((total - current) / rate) : 0;
+          const etaStr = remainingSec >= 60
+            ? `${Math.floor(remainingSec / 60)}p ${remainingSec % 60}s`
+            : `${remainingSec}s`;
+          speedInfo = ` • ${rate.toFixed(1)} bài/s • Còn ~${etaStr}`;
+        }
+
         progressBarFill.style.width = `${pct}%`;
-        progressCountText.textContent = `${current} / ${total} bài (${pct}%)`;
+        progressCountText.textContent = `${current} / ${total} bài (${pct}%)${speedInfo}`;
         progressCurrentMsg.textContent = status.currentPostMessage ? truncateText(status.currentPostMessage, 60) : (status.currentPostUrl ? truncateText(status.currentPostUrl, 60) : '-');
         progressCurrentPub.textContent = status.currentPublisher || status.lastPublisher || '-';
 
@@ -2442,14 +2466,15 @@ function startJobPolling() {
         showToast({
           type: 'success',
           title: 'Hoàn tất quét bài viết',
-          message: 'Trình duyệt đã hoàn thành trích xuất dữ liệu người đăng.'
+          message: 'Đã hoàn thành trích xuất dữ liệu người đăng.'
         });
-        fetchStats();
         fetchBatches();
         fetchPosts();
       }
     } catch (e) {
       console.warn('Lỗi polling status:', e);
+    } finally {
+      isPollingInFlight = false;
     }
   }, 1500);
 }
@@ -2877,20 +2902,25 @@ async function fetchChartData() {
   const trendCanvas = document.getElementById('trendChart');
   if (!trendCanvas || typeof Chart === 'undefined') return;
 
+  if (chartAbortController) chartAbortController.abort();
+  chartAbortController = new AbortController();
+
   try {
     const params = new URLSearchParams();
+    if (state.pageId) params.set('pageId', state.pageId);
     if (state.batchId && state.batchId !== 'ALL') params.set('batchId', state.batchId);
     if (state.since) params.set('since', state.since);
     if (state.until) params.set('until', state.until);
     if (state.publisher) params.set('publisher', state.publisher);
     if (state.status && state.status !== 'ALL') params.set('status', state.status);
     if (state.postType && state.postType !== 'ALL') params.set('postType', state.postType);
+    if (state.mediaType && state.mediaType !== 'ALL') params.set('mediaType', state.mediaType);
     if (state.search && state.search.trim()) params.set('search', state.search.trim());
     appendMinEngagementParams(params);
 
     const queryString = params.toString();
     const url = queryString ? `/api/chart-data?${queryString}` : '/api/chart-data';
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: chartAbortController.signal });
     const data = await res.json();
 
     if (!data.ok) return;
@@ -2908,8 +2938,14 @@ async function fetchChartData() {
       }
     }
   } catch (err) {
+    if (err && err.name === 'AbortError') return;
     console.warn('[Chart] Lỗi cập nhật dữ liệu biểu đồ:', err);
   }
+}
+
+// Alias tương thích cho các nút lọc cũ gọi fetchCharts() (tránh ReferenceError)
+function fetchCharts() {
+  return fetchChartData();
 }
 
 /**
@@ -4600,7 +4636,6 @@ window.addEventListener('DOMContentLoaded', () => {
   checkConfigStatus();
   checkAuthStatus();
   updateSortIndicators();
-  fetchStats();
   fetchPosts();
   fetchBatches();
   fetchAutomationStatus();
